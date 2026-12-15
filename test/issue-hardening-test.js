@@ -17,9 +17,10 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const http = require('http');
+const zlib = require('zlib');
 
 const { validPackageName, safeFilePart } = require('../src/core/pkgname');
-const { resolveZipEntry } = require('../src/core/zip');
+const { resolveZipEntry, ZipArchive, ZipFile } = require('../src/core/zip');
 const store = require('../src/core/store');
 const { findUninstaller, Updater } = require('../src/core/updater');
 const { Provisioner } = require('../src/core/provision');
@@ -36,6 +37,35 @@ async function atest(name, fn) {
 }
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'apkstart-hardening-'));
+
+/** 构造单条目 ZIP；declared 可故意写错，用来模拟解压炸弹伪造中央目录大小 */
+function buildZip(name, data, { method = 8, declared = null } = {}) {
+  const raw = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  const comp = method === 8 ? zlib.deflateRawSync(raw) : raw;
+  const nameBuf = Buffer.from(name);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(method, 8);
+  local.writeUInt32LE(comp.length, 18);
+  local.writeUInt32LE(declared == null ? raw.length : declared, 22);
+  local.writeUInt16LE(nameBuf.length, 26);
+  const cen = Buffer.alloc(46);
+  cen.writeUInt32LE(0x02014b50, 0);
+  cen.writeUInt16LE(20, 4);
+  cen.writeUInt16LE(20, 6);
+  cen.writeUInt16LE(method, 10);
+  cen.writeUInt32LE(comp.length, 20);
+  cen.writeUInt32LE(declared == null ? raw.length : declared, 24);
+  cen.writeUInt16LE(nameBuf.length, 28);
+  cen.writeUInt32LE(0, 42);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(46 + nameBuf.length, 12);
+  eocd.writeUInt32LE(30 + nameBuf.length + comp.length, 16);
+  return Buffer.concat([local, nameBuf, comp, cen, nameBuf, eocd]);
+}
 
 (async () => {
   console.log('\n[issue #2 P0-1 · 包名校验]');
@@ -214,6 +244,103 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'apkstart-hardening-'));
     const csharpCode = ps1.split('\n').map((l) => l.replace(/\/\/.*$/, '')).join('\n');
     assert.doesNotMatch(csharpCode, /Environment\.TickCount/,
       'ApkAgent 计时代码应全部改用单调 TickMs()，避免 32 位回绕');
+  });
+
+  console.log('\n[zip 解压上限 · PR #189]');
+  test('PR #189：声明 100 字节、实际展开 5MB 的条目必须报错，而不是吃光内存', () => {
+    const huge = Buffer.alloc(5 * 1024 * 1024, 0x41);
+    const buf = buildZip('bomb.bin', huge, { method: 8, declared: 100 });
+    const za = new ZipArchive(buf);
+    assert.throws(() => za.read('bomb.bin'), /解压大小超过声明/);
+    const file = path.join(TMP, 'bomb.zip');
+    fs.writeFileSync(file, buf);
+    const zf = new ZipFile(file);
+    try {
+      assert.throws(() => zf.read('bomb.bin'), /解压大小超过声明/);
+    } finally { zf.close(); }
+    // 正常条目不受影响；声明与真实长度不符也要拒绝
+    const ok = buildZip('ok.txt', 'hello apkstart');
+    assert.equal(new ZipArchive(ok).read('ok.txt').toString(), 'hello apkstart');
+    const bad = buildZip('bad.txt', 'hello apkstart', { method: 8, declared: 3 });
+    assert.throws(() => new ZipArchive(bad).read('bad.txt'), /解压大小与声明不符/);
+  });
+  await atest('PR #189：流式 pipeTo 超过「声明 + 1MB 余量」也必须中止', async () => {
+    const huge = Buffer.alloc(5 * 1024 * 1024, 0x42);
+    const file = path.join(TMP, 'bomb-stream.zip');
+    fs.writeFileSync(file, buildZip('bomb.bin', huge, { method: 8, declared: 100 }));
+    const out = path.join(TMP, 'bomb-stream.out');
+    const zf = new ZipFile(file);
+    try {
+      const dest = fs.createWriteStream(out);
+      let err = null;
+      try { await zf.pipeTo('bomb.bin', dest); } catch (e) { err = e; }
+      assert.ok(err && /解压大小超过声明/.test(err.message), '流式解压也必须抛错');
+      dest.destroy();
+      assert.ok(fs.statSync(out).size <= 100 + 1024 * 1024, '落盘不能超过声明的 1MB 余量');
+    } finally { zf.close(); }
+  });
+
+  console.log('\n[安全加固 · shell:open 与窗口代理]');
+  test('PR #188：shell:open 在主进程侧只放行 http(s)', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
+    const start = src.indexOf("ipcMain.handle('shell:open'");
+    const body = src.slice(start, start + 650);
+    assert.match(body, /\^https\?:\\\/\\\//, '必须用 http(s) 正则校验');
+    assert.match(body, /blocked-scheme/, '非 http(s) 要返回明确错误');
+  });
+  await atest('issue #186：agent 回环通道带会话 token，超时条目会从 pending 移除', async () => {
+    const { WinAgent } = require('../src/core/agent');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'core', 'agent.js'), 'utf8');
+    assert.match(src, /randomBytes\(16\)\.toString\('hex'\)/, '每次启动代理要生成随机 token');
+    assert.match(src, /'-Token', this\.token/, 'token 要传给 agent.ps1');
+    const ps1 = fs.readFileSync(path.join(__dirname, '..', 'src', 'core', 'win', 'agent.ps1'), 'utf8');
+    assert.match(ps1, /param\(\[int\]\$Port = 0, \[string\]\$Token = ''\)/, 'agent.ps1 要接收 Token');
+    assert.match(ps1, /S\(line, "token"\) != expectedToken/, '每条指令都要校验 token');
+    assert.match(ps1, /unauthorized/, '不匹配时拒绝并返回错误');
+
+    const a = new WinAgent();
+    a.ensure = async () => {};
+    a.token = 'abc123';
+    const sent = [];
+    a.sock = { write: (s) => sent.push(JSON.parse(s)) };
+    const p1 = a.call({ cmd: 'slow' }, 25).catch((e) => e);
+    const p2 = a.call({ cmd: 'fast' }, 500);
+    await new Promise((r) => setTimeout(r, 1));
+    assert.equal(sent[0].token, 'abc123', '请求里必须带 token');
+    const r1 = await p1;
+    assert.ok(r1 instanceof Error && /超时/.test(r1.message), '第一次调用应超时');
+    assert.equal(a.pending.length, 1, '超时条目必须移除，只剩第二次调用');
+    a._onData('{"ok":true,"which":"fast"}\n');
+    const r2 = await p2;
+    assert.equal(r2.which, 'fast', '后续响应必须交给正确的调用');
+    assert.equal(a.pending.length, 0);
+  });
+
+  console.log('\n[其它 issue 回归]');
+  test('issue #196：独立窗口模式下 fit 不再把模拟器窗口隐藏', () => {
+    const ps1 = fs.readFileSync(path.join(__dirname, '..', 'src', 'core', 'win', 'agent.ps1'), 'utf8');
+    const fitFn = ps1.slice(ps1.indexOf('static void Fit('), ps1.indexOf('static void Raise()'));
+    assert.match(fitFn, /if \(_detachedMode\) return;/, 'Fit 在独立模式下必须直接返回');
+    const fitCmd = ps1.slice(ps1.indexOf('else if (cmd == "fit")'), ps1.indexOf('else if (cmd == "rotate")'));
+    assert.match(fitCmd, /if \(!_detachedMode\)/, 'fit 命令在独立模式下不能再走嵌入逻辑');
+    const appwin = fs.readFileSync(path.join(__dirname, '..', 'src', 'core', 'appwin.js'), 'utf8');
+    const fitNow = appwin.slice(appwin.indexOf('async fitNow()'), appwin.indexOf('scheduleFit(rounds = 1)'));
+    assert.match(fitNow, /if \(this\.detachedMode\) return;/, '独立模式下壳窗口 fitNow 必须跳过');
+  });
+  test('issue #166：安装 APK 允许版本降级（-d），避免残留高版本卡死', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'core', 'adb.js'), 'utf8');
+    const start = src.indexOf('async install(apkPath)');
+    const body = src.slice(start, src.indexOf('async installMultiple(', start));
+    assert.match(body, /\['install', '-r', '-t', '-d'/, '单 APK 安装要带 -d');
+    const multi = src.slice(src.indexOf('async installMultiple('), src.indexOf('async uninstall(', src.indexOf('async installMultiple(')));
+    assert.match(multi, /'-d'/, '分片安装也要带 -d');
+  });
+  test('PR #198：Release 工作流为发布资产生成构建来源证明', () => {
+    const yml = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
+    assert.match(yml, /id-token: write/);
+    assert.match(yml, /attestations: write/);
+    assert.match(yml, /actions\/attest@v4/);
+    assert.match(yml, /gh attestation verify/);
   });
 
   console.log(`\n结果：${passed} 通过，${failed} 失败\n`);

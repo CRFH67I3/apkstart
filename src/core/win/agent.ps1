@@ -10,7 +10,7 @@
 # Everything is P/Invoke from the .NET Framework that ships with Windows 10/11,
 # so there is no native binary to compile, sign or ship.
 # Protocol: TCP on 127.0.0.1, one JSON object per line. First stdout line is "PORT=<n>".
-param([int]$Port = 0)
+param([int]$Port = 0, [string]$Token = '')
 
 $ErrorActionPreference = 'Stop'
 $src = @'
@@ -718,6 +718,10 @@ public class ApkAgent
     static void Fit(int x, int y, int w, int h, bool frame, int clipTop)
     {
         if (_emu == IntPtr.Zero) return;
+        // 独立窗口模式下模拟器窗口是顶层可见窗口，不受宿主矩形约束。
+        // 旧逻辑继续往下走会发现 ep 不在宿主里而调用 ShowWindow(_emu, 0) ——
+        // 于是 F11 / resize 触发的 fit 会把用户正在看的窗口直接藏掉（issue #196）。
+        if (_detachedMode) return;
         // Fit 是 JS 侧每次 resize 都会调的，此时网页层一定已经建好了。
         // 确保模拟器挂在网页层之下（兄弟关系会被网页层盖住并吃掉鼠标）。
         if (_host != IntPtr.Zero)
@@ -1139,7 +1143,7 @@ public class ApkAgent
         catch { }
     }
 
-    public static void Serve(int port)
+    public static void Serve(int port, string token)
     {
         // per-monitor v2（Win10 1703+），失败退回 system-aware
         try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); } catch { try { SetProcessDPIAware(); } catch { } }
@@ -1241,6 +1245,14 @@ public class ApkAgent
                     rx.Remove(0, nl + 1);
                     if (line.Length == 0) continue;
 
+                    // 回环端口只应接受父进程（ApkStart）的指令：每条请求必须带本次会话
+                    // 启动时生成的随机 token，防止同用户会话的其他进程接管窗口操作。
+                    string expectedToken = token ?? "";
+                    if (S(line, "token") != expectedToken)
+                    {
+                        Reply(sock, "{\"ok\":false,\"error\":\"unauthorized\"}");
+                        continue;
+                    }
                     string cmd = S(line, "cmd");
                     if (cmd == "scope")
                     {
@@ -1322,8 +1334,12 @@ public class ApkAgent
                     }
                     else if (cmd == "fit")
                     {
-                        if (_emu == IntPtr.Zero) _emu = FindEmulatorAnywhere();
-                        Fit((int)L(line, "x"), (int)L(line, "y"), (int)L(line, "w"), (int)L(line, "h"), false, (int)L(line, "clipTop"));
+                        // 独立窗口模式由 layout 负责摆放，这里绝不能再走 Fit 的嵌入路径
+                        if (!_detachedMode)
+                        {
+                            if (_emu == IntPtr.Zero) _emu = FindEmulatorAnywhere();
+                            Fit((int)L(line, "x"), (int)L(line, "y"), (int)L(line, "w"), (int)L(line, "h"), false, (int)L(line, "clipTop"));
+                        }
                         Reply(sock, "{\"ok\":true}");
                     }
                     else if (cmd == "rotate")
@@ -1348,7 +1364,7 @@ public class ApkAgent
                         // 独立窗口模式下 Detach() 会把 _emu 清空（它按「嵌入结束」处理），
                         // 所以这里要重新找一次，否则 show/layout 全部作用在空句柄上，
                         // 表现就是「切独立窗口后模拟器窗口不见了」。
-                        if (_emu == IntPtr.Zero) _emu = FindEmulator();
+                        if (_emu == IntPtr.Zero) _emu = FindEmulatorAnywhere();
                         if (_emu != IntPtr.Zero) ShowWindow(_emu, 5);
                         Reply(sock, "{\"ok\":" + (_emu != IntPtr.Zero ? "true" : "false") + "}");
                     }
@@ -1412,7 +1428,7 @@ public class ApkAgent
                         // 独立窗口模式：模拟器窗口是系统原生窗口，这里只把它摆到
                         // 指定屏幕矩形（不 SetParent）。方向/缩放/输入都交给它自己，
                         // 因此不会出现嵌入模式那套黑边、坐标错位、铺不满的问题。
-                        if (_emu == IntPtr.Zero) _emu = FindEmulator();
+                        if (_emu == IntPtr.Zero) _emu = FindEmulatorAnywhere();
                         if (_emu == IntPtr.Zero)
                         {
                             Reply(sock, "{\"ok\":false,\"error\":\"no-emu\"}");
@@ -1536,4 +1552,4 @@ public class ApkAgent
 '@
 
 Add-Type -TypeDefinition $src
-[ApkAgent]::Serve($Port)
+[ApkAgent]::Serve($Port, $Token)
